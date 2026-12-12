@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::protocol::{claude, openai};
 use crate::transform::{TransformContext, TransformError};
 
@@ -19,6 +21,10 @@ pub fn stream_event(
 #[derive(Default)]
 pub struct StreamTransform {
     lifecycle: common::ClaudeStreamLifecycle,
+    /// `output_index`es whose tool-call input has already been forwarded to the
+    /// client, either by `output_item.added` carrying it or by a non-empty
+    /// `*.delta`. Read by [`StreamTransform::dedupe_tool_input`].
+    tool_input_started: BTreeSet<u32>,
 }
 
 impl StreamTransform {
@@ -29,7 +35,9 @@ impl StreamTransform {
     ) -> Result<Vec<claude::StreamEvent>, TransformError> {
         let fallback_start = fallback_message_start(&input);
         let events = match input {
-            openai::ResponseStreamEvent::Known(event) => known_event_to_claude(event),
+            openai::ResponseStreamEvent::Known(event) => {
+                known_event_to_claude(self.dedupe_tool_input(event))
+            }
             openai::ResponseStreamEvent::Unknown(_) => Vec::new(),
             _ => unreachable!(
                 "new non-exhaustive protocol variant requires a lockstep transform update"
@@ -43,6 +51,73 @@ impl StreamTransform {
         _: &TransformContext,
     ) -> Result<Vec<claude::StreamEvent>, TransformError> {
         Ok(self.lifecycle.finish())
+    }
+
+    /// Drop the tool-call input a `*.done` event repeats after it has already
+    /// been forwarded.
+    ///
+    /// `arguments`/`input` on `*.done` is the confirmation of what the deltas
+    /// already carried, not new content. xAI Grok Build (observed 2026-08-24)
+    /// streams the whole payload in one `*.delta` and then sends the identical
+    /// string again in `*.done`; [`done_input_to_claude`] forwards any
+    /// non-empty payload as a second `input_json_delta`, so the client
+    /// concatenates two complete JSON documents (`{..}{..}`) and fails to parse
+    /// the tool input. Clearing the confirmation leaves `content_block_stop` as
+    /// the only thing `*.done` contributes, while upstreams that send the input
+    /// *only* on `*.done` are untouched — nothing was forwarded, so nothing is
+    /// cleared.
+    fn dedupe_tool_input(
+        &mut self,
+        mut event: openai::KnownResponseStreamEvent,
+    ) -> openai::KnownResponseStreamEvent {
+        use openai::KnownResponseStreamEvent as E;
+        match &mut event {
+            E::ResponseOutputItemAdded {
+                item, output_index, ..
+            } => {
+                let carries_input = matches!(
+                    &item.0,
+                    openai::ResponseItem::Typed(
+                        openai::TypedResponseItem::FunctionCall { arguments: input, .. }
+                            | openai::TypedResponseItem::CustomToolCall { input, .. }
+                    ) if !input.is_empty()
+                );
+                if carries_input {
+                    self.tool_input_started.insert(*output_index);
+                }
+            }
+            E::ResponseFunctionCallArgumentsDelta {
+                delta,
+                output_index,
+                ..
+            }
+            | E::ResponseCustomToolCallInputDelta {
+                delta,
+                output_index,
+                ..
+            } => {
+                if !delta.is_empty() {
+                    self.tool_input_started.insert(*output_index);
+                }
+            }
+            E::ResponseFunctionCallArgumentsDone {
+                arguments: input,
+                output_index,
+                ..
+            }
+            | E::ResponseCustomToolCallInputDone {
+                input,
+                output_index,
+                ..
+            } => {
+                let index = *output_index;
+                if self.tool_input_started.remove(&index) {
+                    input.clear();
+                }
+            }
+            _ => {}
+        }
+        event
     }
 }
 
